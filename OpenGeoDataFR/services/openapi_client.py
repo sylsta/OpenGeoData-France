@@ -40,6 +40,10 @@ FAMILY_RULES = {
     "hubeau.eaufrance.fr": {"page_size": 5000},
 }
 
+# Ordre de présentation : référentiels d'objets d'abord, séries de mesures et temps réel en dernier
+PREFERRED_WORDS = ("station", "site", "point", "lieu", "equipement", "etablissement", "commune", "zone", "batiment")
+DEFERRED_WORDS = ("chronique", "mesure", "observation", "analyse", "resultat", "releve", "historique", "_tr", "temps_reel")
+
 DEFAULT_PAGE_SIZE = 1000
 MAX_FEATURES = 50000
 MAX_PAGES = 200
@@ -240,9 +244,20 @@ def find_geo_resources(spec, descriptor_url=""):
             "output": output,
         })
 
-    # Ressources filtrables par territoire en premier
-    resources.sort(key=lambda r: (not r["territory"], r["path"]))
+    resources.sort(key=resource_rank)
     return resources
+
+
+def resource_rank(resource):
+    """
+    Clé de tri : ressources filtrables par territoire, puis séries de mesures et temps réel relégués,
+    puis GeoJSON natif, puis noms d'objets (stations, sites...), moins de paramètres obligatoires, chemin.
+    """
+    last = resource["path"].lower().rstrip("/").rsplit("/", 1)[-1]
+    deferred = any(w in last for w in DEFERRED_WORDS)
+    preferred = any(w in last for w in PREFERRED_WORDS)
+    required = sum(1 for p in resource["params"] if p["required"])
+    return (not resource["territory"], deferred, resource["output"] != "geojson", not preferred, required, resource["path"])
 
 
 def split_territory(territory_filter):

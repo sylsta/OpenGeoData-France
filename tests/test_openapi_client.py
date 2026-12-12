@@ -72,6 +72,20 @@ def test_swagger2_detection():
     assert r["paging"] == {"style": "page", "page": "page", "size": "size", "page_size": 5000, "first_page": 1}
 
 
+def test_resource_order_stations_before_realtime():
+    # Comme Hub'Eau : chroniques_tr (points, bbox) passe après stations (GeoJSON)
+    spec = json.loads(json.dumps(SWAGGER_HUBEAU))
+    spec["paths"]["/v1/niveaux_nappes/chroniques_tr"] = {"get": {
+        "summary": "Lister les chroniques piézométriques en temps réel",
+        "produces": ["application/json"],
+        "parameters": [{"name": "bbox", "in": "query", "type": "array", "items": {"type": "number"}}],
+        "responses": {"200": {"schema": {"type": "object", "properties": {"data": {"type": "array", "items": {
+            "type": "object", "properties": {"longitude": {"type": "number"}, "latitude": {"type": "number"}}}}}}}},
+    }}
+    paths = [r["path"] for r in oa.find_geo_resources(spec)]
+    assert paths == ["/v1/niveaux_nappes/stations", "/v1/niveaux_nappes/chroniques_tr"]
+
+
 def test_openapi3_points_detection():
     res = oa.find_geo_resources(OPENAPI3_POINTS, "https://exemple.gouv.fr/openapi.json")
     assert len(res) == 1
