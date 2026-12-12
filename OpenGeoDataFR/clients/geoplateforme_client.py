@@ -5,6 +5,12 @@ Fournit les accès directs aux référentiels administratifs, BD TOPO, BD FORET,
 """
 
 from ..models import DataItem
+from . import geopf_catalog
+
+try:
+    from qgis.core import Qgis, QgsMessageLog
+except ImportError:
+    Qgis = QgsMessageLog = None
 
 
 class GeoplateformeClient:
@@ -380,4 +386,39 @@ class GeoplateformeClient:
                 )
                 results.append(item)
 
+        # Puis le reste du catalogue (GetCapabilities), hors couches déjà proposées ci-dessus
+        results.extend(self.search_catalog(query, exclude_names=[lyr['layer_name'] for lyr in self.PREDEFINED_LAYERS]))
         return results
+
+    def search_catalog(self, query, exclude_names=(), fetch=None):
+        """Couches WFS et WMS raster du catalogue complet de data.geopf.fr correspondant à la requête."""
+        catalog, errors = geopf_catalog.load_catalog(fetch=fetch)
+        for err in errors:
+            if QgsMessageLog is not None:
+                QgsMessageLog.logMessage(f"Catalogue GéoPlateforme indisponible ({err})", "OpenGeoData France", Qgis.Warning)
+        items = []
+        for service, layer in geopf_catalog.search(catalog, query, exclude_names=exclude_names):
+            is_wfs = service == "wfs"
+            url = self.WFS_URL if is_wfs else self.WMS_RASTER_URL
+            items.append(DataItem(
+                item_id=f"geopf_cat_{service}_{layer['name']}",
+                title=layer['title'],
+                source="GéoPlateforme IGN (catalogue)",
+                data_type="wfs" if is_wfs else "wms",
+                territory="France",
+                scale="france",
+                crs=layer['crs'],
+                date="Catalogue IGN",
+                url=url,
+                service_type="WFS" if is_wfs else "WMS",
+                extra={
+                    'layer_name': layer['name'],
+                    'wms_url': None if is_wfs else url,
+                    'wfs_url': url if is_wfs else None,
+                    'format': 'Flux WFS' if is_wfs else 'Flux WMS',
+                    'category': 'raster' if not is_wfs else '',
+                    'description': layer['abstract'],
+                    'date': 'Catalogue IGN'
+                }
+            ))
+        return items
