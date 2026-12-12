@@ -30,6 +30,7 @@ import concurrent.futures
 import xml.etree.ElementTree as ET  # nosec B405 - DOCTYPE/ENTITY rejetés avant parsing
 from ..models import DataItem
 from .qgis_compat import geometry_type_name, sublayer_separator
+from . import openapi_client
 
 try:
     from qgis.core import (
@@ -462,6 +463,9 @@ class ImportManager:
 
     def _import_item_impl(self, item, as_wms=False, target_crs=None, territory_filter=None, progress_callback=None):
         """Implémentation interne : accumule dans self.created_layers sans le réinitialiser. Retourne (success, msg)."""
+        if item.data_type == 'api':
+            return self._import_api_resource(item, target_crs=target_crs, territory_filter=territory_filter, progress_callback=progress_callback)
+
         if hasattr(item, 'doc_type') and item.data_type == "urban_doc":
             return self._import_urban_doc(item, as_wms=as_wms, target_crs=target_crs, territory_filter=territory_filter, progress_callback=progress_callback)
 
@@ -2416,6 +2420,50 @@ class ImportManager:
         with open(cache_file, 'w', encoding='utf-8') as f_out:
             json.dump({"type": "FeatureCollection", "features": all_features}, f_out, ensure_ascii=False)
         return cache_file
+
+    def _import_api_resource(self, item, target_crs=None, territory_filter=None, progress_callback=None):
+        """
+        Import d'une ressource d'API REST choisie dans le dialogue (item.extra['api_resource'] et ['api_values']) :
+        téléchargement paginé, écriture GeoJSON en cache, découpage et reprojection habituels.
+        """
+        resource = item.extra.get('api_resource') if item.extra else None
+        if not resource:
+            return False, "Aucune ressource géographique n'a été choisie pour cette API."
+        values = dict(item.extra.get('api_values') or {})
+        if progress_callback:
+            progress_callback(f"Interrogation de l'API ({resource['path']})...")
+
+        def fetch(url):
+            with self._fetch_url(url, timeout=60) as resp:
+                payload = resp.read(self.MAX_DOWNLOAD_BYTES + 1)
+            if len(payload) > self.MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("Réponse de l'API trop volumineuse.")
+            return payload
+
+        try:
+            features, capped = openapi_client.fetch_features(resource, values, fetch, max_features=self.MAX_WFS_FEATURES, progress_callback=progress_callback)
+        except (openapi_client.OpenApiError, ValueError) as err:
+            return False, f"Réponse de l'API inexploitable : {err}"
+        except urllib.error.HTTPError as err:
+            return False, f"L'API a refusé la requête (HTTP {err.code}) : {resource['url']}"
+        if not features:
+            return False, "L'API n'a renvoyé aucune entité géolocalisée pour ces paramètres."
+        if capped:
+            _log(f"API '{resource['path']}' : import plafonné à {self.MAX_WFS_FEATURES} entités.", Qgis.MessageLevel.Warning)
+
+        out_dir = tempfile.mkdtemp(prefix="api_", dir=self.cache_dir)
+        cache_file = os.path.join(out_dir, f"api_{openapi_client.slug(resource['path'])}.geojson")
+        with open(cache_file, 'w', encoding='utf-8') as f_out:
+            json.dump({"type": "FeatureCollection", "features": features}, f_out, ensure_ascii=False)
+
+        layer_name = f"{item.title.replace('API : ', '', 1)} - {resource['title']}"
+        layer = QgsVectorLayer(cache_file, layer_name, "ogr")
+        if not layer.isValid():
+            return False, f"Le résultat de l'API n'a pas pu être chargé : {cache_file}"
+        final_layer = self._apply_crs_and_filters(layer, item, target_crs=target_crs, territory_filter=territory_filter)
+        self._add_layer_safely(final_layer)
+        suffix = " (plafonné)" if capped else ""
+        return True, f"API '{layer_name}' [{final_layer.featureCount()} entité(s){suffix}] ajoutée au projet."
 
     def _import_urban_doc(self, item, as_wms=False, target_crs=None, territory_filter=None, progress_callback=None):
         wms_url = item.extra.get('wms_url', 'https://data.geopf.fr/wms-v/ows')

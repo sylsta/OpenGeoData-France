@@ -255,8 +255,9 @@ class DataGouvClient:
         desc = (s.get('description') or '')[:300]
         category = self._detect_category(title, desc, org_name)
 
+        # API REST : importée via son descripteur OpenAPI (voir services/openapi_client.py)
         service_type = "API"
-        data_type = "file_vector"
+        data_type = "api"
         url_lower = base_url.lower()
 
         if 'wms' in url_lower:
@@ -269,9 +270,10 @@ class DataGouvClient:
             data_type = 'wms'
             service_type = 'WMTS'
 
+        restricted = (s.get('access_type') or 'open') != 'open'
         return DataItem(
             item_id=f"dataservice_{s.get('id') or _stable_id(base_url)}",
-            title=f"API : {title}",
+            title=f"API : {title}" + (" (accès restreint)" if restricted else ""),
             source=f"API Publique ({org_name})",
             data_type=data_type,
             territory="France",
@@ -281,8 +283,10 @@ class DataGouvClient:
             url=base_url,
             service_type=service_type,
             extra={
-                'format': f'API {service_type}',
+                'format': f'API {service_type}' if data_type != 'api' else 'API REST',
                 'category': category,
+                'doc_url': s.get('machine_documentation_url') or '',
+                'access_type': s.get('access_type') or 'open',
                 'organization': org_name,
                 'description': desc,
                 'web_url': f"https://www.data.gouv.fr/fr/dataservices/{s.get('id', '')}/"
