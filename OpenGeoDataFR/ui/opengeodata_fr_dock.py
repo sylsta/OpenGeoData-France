@@ -44,6 +44,9 @@ from ..services.export_service import ExportService
 from ..services.nlp_search_engine import NLPSearchEngine
 from .territory_filter_dialog import TerritoryFilterDialog
 from .import_option_dialog import ImportFilterOptionDialog
+from .api_resource_dialog import ApiResourceDialog
+from ..services import openapi_client
+from ..utils.ssl_helper import fetch_url_bytes
 from . import qt_compat
 
 
@@ -1221,6 +1224,11 @@ class OpenGeoDataFRDock(QDockWidget):
                 self.iface.messageBar().pushMessage(LOG_TAG, "Une importation est déjà en cours.", Qgis.Info, 3)
             return
 
+        # API REST : choix de la ressource dans son descripteur OpenAPI
+        if getattr(item, 'data_type', '') == 'api':
+            self._import_api_item(item)
+            return
+
         # 1. Demande systématique préalable : Importer avec découpage territorial ou sans filtre (France entière)
         current_terr = self.txt_territory.text().strip()
         dlg = ImportFilterOptionDialog(item=item, current_territory=current_terr, as_wms=as_wms, parent=self)
@@ -1308,3 +1316,75 @@ class OpenGeoDataFRDock(QDockWidget):
             # Laisse une chance à l'import de se terminer proprement avant le déchargement
             worker.wait(2000)
             self.import_worker = None
+
+    def _api_target_crs(self):
+        # Projection cible de l'import si le dock en propose une, sinon projection source
+        getter = getattr(self, 'get_selected_target_crs', None)
+        return getter() if callable(getter) else "Native"
+
+    def _api_bbox(self, territory):
+        """Emprise WGS84 (minx, miny, maxx, maxy) du territoire, ou None."""
+        try:
+            geom, crs_str = self.import_manager._get_territory_geometry(territory)
+            if not geom or geom.isEmpty():
+                return None
+            bbox = geom.boundingBox()
+            if crs_str and crs_str.upper() != "EPSG:4326":
+                xform = QgsCoordinateTransform(QgsCoordinateReferenceSystem(crs_str), QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+                bbox = xform.transformBoundingBox(bbox)
+            return (bbox.xMinimum(), bbox.yMinimum(), bbox.xMaximum(), bbox.yMaximum())
+        except Exception as err:  # noqa: BLE001
+            _log(f"Emprise du territoire indisponible : {err}")
+            return None
+
+    def _import_api_item(self, item):
+        """Lit le descripteur OpenAPI de l'API, fait choisir la ressource et ses paramètres, puis lance l'import."""
+        extra = item.extra or {}
+        if extra.get('access_type', 'open') != 'open':
+            QMessageBox.information(self, "API à accès restreint",
+                                    "Cette API demande une habilitation ou une clé : import automatique impossible.")
+            return
+        doc_url = extra.get('doc_url')
+        if not doc_url:
+            QMessageBox.information(self, "API non décrite",
+                                    "Cette API ne publie pas de descripteur OpenAPI sur data.gouv.fr : import automatique impossible.")
+            return
+
+        self.lbl_status.setText(f"Lecture de la description de l'API '{item.title}'...")
+        QApplication.setOverrideCursor(qt_compat.get_qt_enum('CursorShape', 'WaitCursor', 3))
+        try:
+            spec = openapi_client.parse_descriptor(fetch_url_bytes(doc_url, timeout_ms=15000))
+            resources = openapi_client.find_geo_resources(spec, doc_url)
+        except Exception as err:  # noqa: BLE001
+            resources, error = [], str(err)
+        else:
+            error = ""
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not resources:
+            msg = error or "Aucune ressource de cette API ne renvoie de données géographiques (GeoJSON ou coordonnées)."
+            self.lbl_status.setText(f"API non importable : {msg}")
+            QMessageBox.information(self, "API non importable", msg)
+            return
+
+        dlg = ApiResourceDialog(item, resources, territory_filter=self.txt_territory.text().strip(),
+                                bbox_provider=self._api_bbox, parent=self)
+        if qt_compat.exec_dialog(dlg) != qt_compat.DialogAccepted:
+            self.lbl_status.setText("Importation annulée par l'utilisateur.")
+            return
+
+        item.extra = dict(extra, api_resource=dlg.resource, api_values=dlg.values)
+        self.lbl_status.setText(f"Importation de '{item.title}' ({dlg.resource['path']}) en cours...")
+        self.progress_bar.setVisible(True)
+
+        self.import_worker = ImportWorker(
+            import_manager=self.import_manager,
+            item=item,
+            target_crs=self._api_target_crs(),
+            territory_filter=dlg.territory_filter
+        )
+        self.import_worker.progress_updated.connect(self.on_import_progress)
+        self.import_worker.import_finished.connect(self.on_import_finished)
+        _keep_alive(self.import_worker)
+        self.import_worker.start()
